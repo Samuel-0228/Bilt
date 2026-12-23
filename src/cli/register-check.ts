@@ -16,6 +16,15 @@ export function registerCheckCommands(program: Command): void {
       "Scan only changes between base git ref and current branch",
     )
     .option("--categories <list>", "Comma-separated list of categories to check")
+    .option("--compact", "Agent format: return only essential finding fields (lowers token cost)")
+    .option("--fields <list>", "Agent format: comma-separated finding fields to keep")
+    .option("--min-precision <tier>", "Agent format: minimum precision tier (high|medium|low)")
+    .option("--severities <list>", "Agent format: comma-separated severities to keep, e.g. critical,high")
+    .option("--limit <n>", "Agent format: maximum findings to return")
+    .option("--offset <n>", "Agent format: findings to skip (pagination)")
+    .option("--only-new", "Agent format: return only findings new since the previous run")
+    .option("--fail-on <list>", "Exit 1 when a finding matches these severities, e.g. critical,high")
+    .option("--fix", "Apply safe fixes first, then run the readiness gate and report the delta")
     .action(
       async (
         dir: string,
@@ -24,11 +33,25 @@ export function registerCheckCommands(program: Command): void {
           changed?: boolean;
           base?: string;
           categories?: string;
+          compact?: boolean;
+          fields?: string;
+          minPrecision?: string;
+          severities?: string;
+          limit?: string;
+          offset?: string;
+          onlyNew?: boolean;
+          failOn?: string;
+          fix?: boolean;
         },
       ) => {
         try {
           const { executeCheck } = await import("../commands/check.js");
-          const exitCode = await executeCheck(dir, opts);
+          const exitCode = await executeCheck(dir, {
+            ...opts,
+            minPrecision: opts.minPrecision as "high" | "medium" | "low" | undefined,
+            limit: opts.limit ? Number.parseInt(opts.limit, 10) : undefined,
+            offset: opts.offset ? Number.parseInt(opts.offset, 10) : undefined,
+          });
           process.exitCode = exitCode;
         } catch (error) {
           printError(error);
@@ -152,6 +175,74 @@ export function registerCheckCommands(program: Command): void {
         } catch (error) {
           printError(error);
           process.exitCode = 2;
+        }
+      },
+    );
+
+  // ─── bilt evidence ───────────────────────────────────────────────────────────
+  program
+    .command("evidence")
+    .description("Record answers to guided (needs-review) finding questions in .bilt/evidence.json")
+    .argument("[fingerprint]", "Finding fingerprint to answer questions for")
+    .option("--answer <kv...>", "Answer as <question-id>=<value> (repeatable)")
+    .option("--note <text>", "Optional justification stored with the answer")
+    .option("--by <name>", "Who is answering (default: agent name / BILT_AGENT_NAME)")
+    .option("--list", "List all recorded evidence")
+    .option("--format <format>", "Output format: human, agent, json", "human")
+    .option("--dir <dir>", "Project directory", ".")
+    .action(
+      async (
+        fingerprint: string | undefined,
+        opts: {
+          answer?: string[];
+          note?: string;
+          by?: string;
+          list?: boolean;
+          format?: "human" | "agent" | "json";
+          dir?: string;
+        },
+      ) => {
+        try {
+          const { executeEvidence } = await import("../commands/evidence.js");
+          const exitCode = await executeEvidence(fingerprint, opts);
+          process.exitCode = exitCode;
+        } catch (error) {
+          printError(error);
+          process.exitCode = 3;
+        }
+      },
+    );
+
+  // ─── bilt patch ──────────────────────────────────────────────────────────────
+  program
+    .command("patch")
+    .description("Print the unified diff Bilt would apply for a finding (or all fixable findings)")
+    .argument("[fingerprint]", "Finding fingerprint (default: all fixable findings)")
+    .argument("[dir]", "Project directory (also accepts --dir)", ".")
+    .option("--fingerprint <fp>", "Alias for the fingerprint argument")
+    .option("--apply", "Apply the targeted safe fix (creates a snapshot first)")
+    .option("--safe", "With --apply: apply only safe fixes")
+    .option("--format <format>", "Output format: human, agent, json", "agent")
+    .option("--dir <dir>", "Project directory", ".")
+    .action(
+      async (
+        fingerprint: string | undefined,
+        dir: string,
+        opts: {
+          fingerprint?: string;
+          apply?: boolean;
+          safe?: boolean;
+          format?: "human" | "agent" | "json";
+          dir?: string;
+        },
+      ) => {
+        try {
+          const { executePatch } = await import("../commands/patch.js");
+          const exitCode = await executePatch(fingerprint, opts.dir && opts.dir !== "." ? opts.dir : dir || ".", opts);
+          process.exitCode = exitCode;
+        } catch (error) {
+          printError(error);
+          process.exitCode = 3;
         }
       },
     );

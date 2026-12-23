@@ -261,3 +261,55 @@ Do not declare complete until status is `"pass"` or all remaining issues are acc
 - Protocol builder: [`src/core/agent/protocol.ts`](../src/core/agent/protocol.ts)  
 - Finding schema: [`src/core/readiness/finding.ts`](../src/core/readiness/finding.ts)  
 - Agent contract tests: [`tests/agent/protocol-contract.test.ts`](../tests/agent/protocol-contract.test.ts)
+
+
+---
+
+## Agent Loop P0 Extensions (v1.1.9)
+
+### Output shaping (`bilt check --format agent`)
+
+| Flag | Effect |
+|---|---|
+| `--compact` | Keep only essential finding fields (id, fingerprint, ruleId, category, mode, severity, precision, maturity, status, lifecycle, title, fixable, locations, objective, verification) |
+| `--fields a,b,c` | Project findings to exactly these fields |
+| `--min-precision high\|medium\|low` | Drop findings below the precision tier |
+| `--severities critical,high` | Keep only these severities |
+| `--limit N --offset N` | Paginate findings |
+| `--only-new` | Only findings new since the previous session run |
+| `--fail-on critical,high` | Exit 1 if any finding matches these severities |
+| `--fix` | Apply safe fixes (`fix --safe`), then run the gate and report the delta |
+
+Shaped responses include a `view` block (`totalFindings`, `returned`, `offset`, `limit`, `compact`, `fields`, ...). `status`/`summary`/`nextAction` always reflect the **full** run.
+
+### Finding lifecycle
+
+Every finding carries `lifecycle: "new" | "persisted" | "regressed"` — its delta vs. the previous `.bilt/state/session.json` run.
+
+### Guided questions & evidence
+
+Guided (`needs-review`) findings include `questions[]` (`{id, type: confirm|select|file-path|text, prompt, options?, expected?, required}`) and an `evidenceCommand`. Record answers with:
+
+```bash
+npx bilt evidence <fingerprint> --answer authorization-required=true \
+  --answer owner-check-present=true \
+  --answer evidence-location=src/docs.ts:42 --format agent
+npx bilt evidence --list --format agent
+```
+
+Answers persist to `.bilt/evidence.json`. When every required question is answered with its expected value, the finding's `evidenceStatus` becomes `"satisfied"` on the next `check` and the review gate clears for it (audit trail retained).
+
+### Patches
+
+```bash
+npx bilt patch --format agent                 # diffs for all fixable findings
+npx bilt patch <fingerprint> --format agent   # one finding
+npx bilt patch <fingerprint> --apply --safe   # apply just this safe fix (snapshot first)
+```
+
+Patch generation applies the fix against a snapshot, diffs, and restores the working tree — the tree is never left modified by `patch` without `--apply`.
+
+### MCP tools (v2)
+
+`bilt_patch`, `bilt_evidence`, and `bilt_verify` join `bilt_check`, `bilt_scan`, `bilt_doctor`, `bilt_explain`, `bilt_list_rules`. All tools carry annotations (`readOnlyHint` etc.) and return `structuredContent` alongside text content. `bilt_check` accepts `compact`, `fields`, `min_precision`, `only_new`, and `limit`. `bilt_explain` includes `reproTest` (minimal failing snippet + verification assertion) where a template exists.
+

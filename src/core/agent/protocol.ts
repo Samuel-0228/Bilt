@@ -18,6 +18,9 @@ import { normalizeAgentAction } from '../readiness/finding.js';
 import type { ReadinessCategory } from '../readiness/taxonomy.js';
 import type { AgentSession, SessionStatus, EscalationReason } from './session.js';
 import { DISCLAIMER } from '../readiness/disclaimer.js';
+import { getGuidedQuestions, type GuidedQuestion } from '../readiness/questions.js';
+import { evaluateFindingEvidence, type EvidenceManifest } from '../readiness/evidence-store.js';
+import { annotateLifecycle, type FindingLifecycle } from './output-options.js';
 
 export type { EscalationReason };
 
@@ -110,6 +113,13 @@ export interface AgentFinding extends BiltCheckFinding {
   verification: string;
   locations: FindingLocation[];
   agentAction: AgentActionContract;
+  /** Delta vs previous session run: new | persisted | regressed. */
+  lifecycle?: FindingLifecycle;
+  /** Structured questions for guided (needs-review) findings. */
+  questions?: GuidedQuestion[];
+  /** Evidence recorded via `bilt evidence` for this finding. */
+  evidenceStatus?: 'satisfied' | 'partial' | 'none';
+  evidenceCommand?: string;
 }
 
 /**
@@ -145,6 +155,8 @@ export interface AgentResponse {
   allowedToContinue: boolean;
   summary: AgentSummary;
   findings: AgentFinding[];
+  /** Describes filtering/projection applied by --compact/--fields/etc. */
+  view?: Record<string, unknown>;
   /**
    * Deterministic next action for the agent.
    * Agents MUST NOT decide what to do next independently of this field.
@@ -180,6 +192,8 @@ export interface BuildAgentResponseOptions {
   hasDesignBrief?: boolean;
   /** Explicit list of regressed fingerprints. */
   regressedFingerprints?: string[];
+  /** Stored guided-evidence manifest (.bilt/evidence.json) when loaded. */
+  evidenceManifest?: EvidenceManifest;
 }
 
 export function buildAgentResponse(opts: BuildAgentResponseOptions): AgentResponse {
@@ -195,7 +209,32 @@ export function buildAgentResponse(opts: BuildAgentResponseOptions): AgentRespon
   }
 
   // ── Normalize findings ────────────────────────────────────────────────────────
-  const findings: AgentFinding[] = result.findings.map(normalizeFinding);
+  let findings: AgentFinding[] = result.findings.map(normalizeFinding);
+
+  // Lifecycle annotation (new | persisted | regressed vs previous run)
+  const previousForLifecycle = opts.previousFingerprints ?? session?.previousFingerprints;
+  findings = annotateLifecycle(
+    findings,
+    previousForLifecycle,
+    opts.regressedFingerprints || session?.regressions || [],
+  ) as AgentFinding[];
+
+  // Guided questions + evidence status
+  findings = findings.map((f) => {
+    if (f.mode !== 'guided') return f;
+    const questions = getGuidedQuestions(f);
+    if (questions.length === 0) return f;
+    const evaluation = opts.evidenceManifest
+      ? evaluateFindingEvidence(f, opts.evidenceManifest)
+      : { status: 'none' as const };
+    return {
+      ...f,
+      questions,
+      evidenceStatus: evaluation.status,
+      evidenceCommand:
+        `npx bilt evidence ${f.fingerprint} --answer <question-id>=<value> --format agent`,
+    };
+  });
   const blockingFindings = result.gate.blockingFindings.map(normalizeFinding);
   const reviewFindings = result.gate.reviewFindings.map(normalizeFinding);
 
@@ -403,6 +442,19 @@ function computeNextAction(
     const designFindings = reviewFindings.filter((f) => f.category === 'design-quality');
     const otherReviewFindings = reviewFindings.filter((f) => f.category !== 'design-quality');
 
+    // Guided findings with satisfied evidence no longer need human review.
+    const pendingReview = otherReviewFindings.filter(
+      (f) => (f as AgentFinding).evidenceStatus !== 'satisfied',
+    );
+    if (designFindings.length === 0 && pendingReview.length === 0 && otherReviewFindings.length > 0) {
+      return {
+        type: 'verify',
+        findingIds: [],
+        instruction:
+          'All guided findings have satisfied evidence on record. Re-run "npx bilt check --format agent" to refresh the gate status.',
+      };
+    }
+
     if (designFindings.length > 0) {
       const targetFiles = Array.from(
         new Set(
@@ -443,10 +495,11 @@ function computeNextAction(
 
     return {
       type: 'review',
-      findingIds: reviewFindings.map((f) => f.id || f.fingerprint),
+      findingIds: pendingReview.map((f) => f.id || f.fingerprint),
       instruction:
-        `${reviewFindings.length} finding(s) require human review. ` +
-        'Present findings to the developer. Do NOT auto-fix or suppress without explicit approval.',
+        `${pendingReview.length} finding(s) require human review. ` +
+        'Answer each finding\'s `questions` with `npx bilt evidence <fingerprint> --answer <question-id>=<value>` ' +
+        '(or present them to the developer). Do NOT auto-fix or suppress without explicit approval.',
     };
   }
 

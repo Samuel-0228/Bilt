@@ -132,6 +132,12 @@ export const authorizationChecker: CategoryChecker = {
           "Confirm that private routes are protected by authorization middleware and cannot be queried anonymously.",
         evidenceRequired: true,
         fixable: false,
+        locations: context.routeMap.slice(0, 20).map((r) => ({
+          file: r.file,
+          startLine: r.line,
+          context: `${r.method} ${r.path}`,
+        })),
+        filesToInspect: [...new Set(context.routeMap.slice(0, 20).map((r) => r.file))],
         fingerprint: generateCheckFingerprint("AUTHZ-GUIDED-002", "routes"),
       });
     }

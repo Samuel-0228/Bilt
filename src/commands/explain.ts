@@ -9,6 +9,7 @@ import { TAXONOMY } from "../core/readiness/taxonomy.js";
 import { colors, glyphs, divider } from "../ui/theme.js";
 import { RULE_TEMPLATES } from "../core/finding/templates.js";
 import { ALL_SECURITY_RULES } from "../core/security-engine/rules/index.js";
+import { getRuleReproTemplate } from "../core/finding/repro-templates.js";
 import { DESIGN_RULES } from "../core/design/catalog.js";
 import type { RuleTemplate } from "../core/finding/types.js";
 import type { SecurityRule } from "../core/security-engine/types.js";
@@ -333,7 +334,8 @@ export async function executeExplain(
   if (RULE_TEMPLATES[upper]) {
     const template = RULE_TEMPLATES[upper]!;
     if (isJson) {
-      console.log(JSON.stringify(template, null, 2));
+      const repro = getRuleReproTemplate(template.rule_id);
+      console.log(JSON.stringify(repro ? { ...template, reproTest: repro } : template, null, 2));
     } else {
       printFormattedRuleTemplate(template);
     }
@@ -346,7 +348,8 @@ export async function executeExplain(
   );
   if (secRule) {
     if (isJson) {
-      console.log(JSON.stringify(secRule, null, 2));
+      const repro = getRuleReproTemplate(secRule.id);
+      console.log(JSON.stringify(repro ? { ...secRule, reproTest: repro } : secRule, null, 2));
     } else {
       printFormattedSecurityRule(secRule);
     }

@@ -8,6 +8,14 @@ import { RULE_TEMPLATES, getRuleTemplate } from "../core/finding/templates.js";
 import { ALL_SECURITY_RULES } from "../core/security-engine/rules/index.js";
 import type { AgentOutput } from "../core/output/types.js";
 import { VERSION } from "../version.js";
+import { runChecks } from "../core/readiness/check-runner.js";
+import { formatAgentCheckOutput } from "../core/readiness/formatters/agent.js";
+import { shapeAgentResponse } from "../core/agent/output-options.js";
+import { loadEvidence, recordEvidenceAnswer } from "../core/readiness/evidence-store.js";
+import { getGuidedQuestions } from "../core/readiness/questions.js";
+import { generateFixActions } from "../commands/fix/plan.js";
+import { buildFixPatch } from "../core/fix/patch.js";
+import { getRuleReproTemplate } from "../core/finding/repro-templates.js";
 
 export interface MCPToolDefinition {
   name: string;
@@ -17,13 +25,20 @@ export interface MCPToolDefinition {
     properties: Record<string, any>;
     required?: string[];
   };
+  /** MCP tool annotations (hints for hosts/agents). */
+  annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean; idempotentHint?: boolean };
+  /** JSON Schema for structuredContent returned alongside text content. */
+  outputSchema?: Record<string, any>;
 }
+
+const READ_ONLY = { readOnlyHint: true, idempotentHint: true } as const;
 
 export const MCP_TOOLS: MCPToolDefinition[] = [
   {
     name: "bilt_check",
+    annotations: READ_ONLY,
     description:
-      "Run deterministic security checks against the repository or git diff scope, returning structured agent feedback.",
+      "Run the production-readiness gate (bilt check) and return the canonical AgentResponse as structuredContent. Supports compact/fields/min_precision/only_new shaping to save tokens.",
     inputSchema: {
       type: "object",
       properties: {
@@ -43,11 +58,17 @@ export const MCP_TOOLS: MCPToolDefinition[] = [
           type: "boolean",
           description: "Include sanitized untrusted code snippets",
         },
+        compact: { type: "boolean", description: "Return only essential finding fields (saves tokens)" },
+        fields: { type: "string", description: "Comma-separated finding fields to keep" },
+        min_precision: { type: "string", enum: ["high", "medium", "low"], description: "Minimum precision tier" },
+        only_new: { type: "boolean", description: "Return only findings new since the previous run" },
+        limit: { type: "number", description: "Maximum findings to return" },
       },
     },
   },
   {
     name: "bilt_scan",
+    annotations: READ_ONLY,
     description:
       "Run complete multi-domain repository health scan (secrets, env, git hygiene, dependencies, performance).",
     inputSchema: {
@@ -66,6 +87,7 @@ export const MCP_TOOLS: MCPToolDefinition[] = [
   },
   {
     name: "bilt_doctor",
+    annotations: READ_ONLY,
     description:
       "Generate comprehensive repository health report with scores across 6 health domains.",
     inputSchema: {
@@ -80,6 +102,7 @@ export const MCP_TOOLS: MCPToolDefinition[] = [
   },
   {
     name: "bilt_explain",
+    annotations: READ_ONLY,
     description:
       "Retrieve static, prompt-injection-safe explanation and remediation guidance for a specific rule ID or concept.",
     inputSchema: {
@@ -95,6 +118,7 @@ export const MCP_TOOLS: MCPToolDefinition[] = [
   },
   {
     name: "bilt_list_rules",
+    annotations: READ_ONLY,
     description:
       "List all active deterministic security rules, precision tiers, and maturity flags.",
     inputSchema: {
@@ -102,50 +126,116 @@ export const MCP_TOOLS: MCPToolDefinition[] = [
       properties: {},
     },
   },
+  {
+    name: "bilt_patch",
+    annotations: READ_ONLY,
+    description:
+      "Return the unified diff Bilt would apply for one fixable finding fingerprint (or all fixable findings). Never modifies files.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        dir: { type: "string", description: "Project directory path (default: .)" },
+        fingerprint: { type: "string", description: "Finding fingerprint; omit for all fixable findings" },
+      },
+    },
+  },
+  {
+    name: "bilt_evidence",
+    annotations: { readOnlyHint: false, destructiveHint: false },
+    description:
+      "Record an answer to a guided (needs-review) finding question, or list/show recorded evidence. Persists to .bilt/evidence.json.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        dir: { type: "string", description: "Project directory path (default: .)" },
+        fingerprint: { type: "string", description: "Finding fingerprint to answer" },
+        question_id: { type: "string", description: "Question ID from the finding's questions[]" },
+        answer: { description: "Answer value (boolean for confirm, string otherwise)" },
+        note: { type: "string", description: "Optional justification" },
+        list: { type: "boolean", description: "List all recorded evidence instead of writing" },
+      },
+    },
+  },
+  {
+    name: "bilt_verify",
+    annotations: READ_ONLY,
+    description:
+      "Strict verification against a base git ref (bilt verify): fails on tamper or introduced violations. For CI/PR gates.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        dir: { type: "string", description: "Project directory path (default: .)" },
+        base: { type: "string", description: "Base git ref (e.g. origin/main)" },
+      },
+    },
+  },
 ];
 
 /**
  * Handle execution of an MCP tool call.
  */
+export interface MCPToolResult {
+  content: Array<{ type: "text"; text: string }>;
+  structuredContent?: Record<string, any>;
+  isError?: boolean;
+}
+
+function jsonResult(payload: Record<string, any>): MCPToolResult {
+  return {
+    content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+    structuredContent: payload,
+  };
+}
+
 export async function handleMcpToolCall(
   name: string,
   args: Record<string, any> = {},
-): Promise<{
-  content: Array<{ type: "text"; text: string }>;
-  isError?: boolean;
-}> {
+): Promise<MCPToolResult> {
   try {
     switch (name) {
       case "bilt_check": {
         const rootDir = path.resolve(args.dir || ".");
-        const scanResult = await executeScan(rootDir, {
+        const result = await runChecks({
+          dir: rootDir,
           changed: args.changed,
           base: args.base,
-          quiet: true,
-          silent: true,
+          format: "agent",
         });
-
-        const agentFindings = scanResult.findings.map((f) =>
-          toAgentFinding(f, {
-            introducedByChange: f.introducedByChange !== false,
-            untrustedSnippet:
-              args.snippets && f.preview
-                ? sanitizeSnippet(f.preview, 200)
-                : undefined,
-          }),
+        const manifest = await loadEvidence(rootDir).catch(() => undefined);
+        const built = formatAgentCheckOutput(
+          result,
+          VERSION,
+          "bilt check --format agent",
+          rootDir,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
         );
-
-        const agentOutput: AgentOutput = formatAgentOutput({
-          toolVersion: VERSION,
-          findings: agentFindings,
-          introducedOnly: Boolean(args.changed || args.base),
-        });
-
-        return {
-          content: [
-            { type: "text", text: JSON.stringify(agentOutput, null, 2) },
-          ],
+        // Enrich guided findings with questions/evidence (builder is pure).
+        const enriched = {
+          ...built,
+          findings: built.findings.map((f) => {
+            if (f.mode !== "guided") return f;
+            const questions = getGuidedQuestions(f);
+            return questions.length
+              ? {
+                  ...f,
+                  questions,
+                  evidenceStatus: manifest?.records[f.fingerprint] ? "partial" : "none",
+                  evidenceCommand: `npx bilt evidence ${f.fingerprint} --answer <question-id>=<value> --format agent`,
+                }
+              : f;
+          }),
         };
+        const shaped = shapeAgentResponse(enriched as never, {
+          compact: args.compact,
+          fields: args.fields,
+          minPrecision: args.min_precision,
+          onlyNew: args.only_new,
+          limit: typeof args.limit === "number" ? args.limit : undefined,
+        });
+        return jsonResult(shaped as unknown as Record<string, any>);
       }
 
       case "bilt_scan": {
@@ -195,34 +285,31 @@ export async function handleMcpToolCall(
 
         const upper = target.toUpperCase();
         if (RULE_TEMPLATES[upper]) {
-          return {
-            content: [
-              {
-                type: "text",
-                text: JSON.stringify(RULE_TEMPLATES[upper], null, 2),
-              },
-            ],
-          };
+          const tpl = RULE_TEMPLATES[upper]!;
+          const repro = getRuleReproTemplate(tpl.rule_id);
+          return jsonResult({
+            ...tpl,
+            ...(repro ? { reproTest: repro } : {}),
+          } as Record<string, any>);
         }
 
         const secRule = ALL_SECURITY_RULES.find(
           (r) => r.id.toLowerCase() === target.toLowerCase(),
         );
         if (secRule) {
-          return {
-            content: [
-              {
-                type: "text",
-                text: JSON.stringify(secRule, null, 2),
-              },
-            ],
-          };
+          const repro = getRuleReproTemplate(secRule.id);
+          return jsonResult({
+            ...(secRule as unknown as Record<string, any>),
+            ...(repro ? { reproTest: repro } : {}),
+          });
         }
 
         const template = getRuleTemplate(target);
-        return {
-          content: [{ type: "text", text: JSON.stringify(template, null, 2) }],
-        };
+        const repro = getRuleReproTemplate(template.rule_id);
+        return jsonResult({
+          ...template,
+          ...(repro ? { reproTest: repro } : {}),
+        } as Record<string, any>);
       }
 
       case "bilt_list_rules": {
@@ -238,6 +325,66 @@ export async function handleMcpToolCall(
         return {
           content: [{ type: "text", text: JSON.stringify(rules, null, 2) }],
         };
+      }
+
+      case "bilt_patch": {
+        const rootDir = path.resolve(args.dir || ".");
+        const scanResult = await executeScan(rootDir, { silent: true, retainSecrets: true });
+        const actions = await generateFixActions(rootDir, scanResult.findings, {});
+        const findingById = new Map(scanResult.findings.map((f) => [f.id, f]));
+        const patches = [];
+        for (const fix of actions) {
+          const finding = findingById.get(fix.findingId);
+          const fingerprint = finding?.fingerprint || fix.findingId;
+          if (args.fingerprint && fingerprint !== args.fingerprint && fix.findingId !== args.fingerprint) continue;
+          const built = await buildFixPatch(rootDir, fix, finding?.file ? [finding.file, ".gitignore", ".env.example"] : [".gitignore", ".env.example"]);
+          patches.push({ fingerprint, findingId: fix.findingId, fixId: fix.id, fixType: fix.type, ...built });
+        }
+        return jsonResult({ tool: "bilt_patch", projectRoot: rootDir, count: patches.length, patches });
+      }
+
+      case "bilt_evidence": {
+        const rootDir = path.resolve(args.dir || ".");
+        if (args.list || !args.fingerprint) {
+          const manifest = await loadEvidence(rootDir);
+          const records = Object.values(manifest.records);
+          return jsonResult({ tool: "bilt_evidence", projectRoot: rootDir, count: records.length, records });
+        }
+        if (!args.question_id || args.answer === undefined) {
+          const manifest = await loadEvidence(rootDir);
+          return jsonResult({
+            tool: "bilt_evidence",
+            projectRoot: rootDir,
+            record: manifest.records[String(args.fingerprint)] ?? null,
+            usage: "Call with question_id and answer to record evidence.",
+          });
+        }
+        const result = await runChecks({ dir: rootDir, format: "agent" });
+        const match = result.findings.find((f) => f.fingerprint === args.fingerprint);
+        if (!match) {
+          return { isError: true, content: [{ type: "text", text: `No finding with fingerprint ${args.fingerprint}. Run bilt_check first.` }] };
+        }
+        const questions = getGuidedQuestions(match);
+        const record = await recordEvidenceAnswer(rootDir, {
+          fingerprint: String(args.fingerprint),
+          ruleId: match.ruleId,
+          questionId: String(args.question_id),
+          answer: args.answer as string | boolean,
+          note: args.note,
+          questions,
+        });
+        return jsonResult({ tool: "bilt_evidence", projectRoot: rootDir, record, complete: record.complete });
+      }
+
+      case "bilt_verify": {
+        const rootDir = path.resolve(args.dir || ".");
+        const result = await runChecks({
+          dir: rootDir,
+          base: args.base || "origin/main",
+          format: "agent",
+        });
+        const built = formatAgentCheckOutput(result, VERSION, "bilt verify --format agent", rootDir);
+        return jsonResult(built as unknown as Record<string, any>);
       }
 
       default:
@@ -373,7 +520,7 @@ export function startMcpServer(): void {
           result: {
             protocolVersion: "2024-11-05",
             serverInfo: { name: "bilt-mcp", version: VERSION },
-            capabilities: { tools: {} },
+            capabilities: { tools: { listChanged: true } },
           },
         };
         await writeResponse(response);
