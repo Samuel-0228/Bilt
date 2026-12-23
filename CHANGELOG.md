@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.9] - 2026-12-23
+
+### Agent Loop P0 — Close the Loop for AI Coding Agents
+
+- **Compact & shaped agent output** (`bilt check --format agent`): new `--compact`, `--fields <list>`, `--min-precision <tier>`, `--severities <list>`, `--limit/--offset`, and `--only-new` options, plus a `view` block describing what was returned. Compact mode cuts output by ~66% on this repo (42 KB → 14 KB). `--fail-on <list>` promotes matching severities to exit code 1.
+- **Per-finding lifecycle**: every finding now carries `lifecycle: new | persisted | regressed` (delta vs. the previous session run).
+- **Guided questions + evidence protocol**: `needs-review` findings now carry structured `questions[]` (confirm/select/file-path/text). New `bilt evidence <fingerprint> --answer <id>=<value>` records answers to `.bilt/evidence.json`; complete evidence flips `evidenceStatus` to `satisfied` and clears the review gate with an audit trail.
+- **Patch-per-finding**: new `bilt patch [fingerprint] --format agent|human` prints the exact unified diff Bilt would apply (working tree left untouched), and `bilt patch <fp> --apply --safe` applies a single safe fix. `bilt check --fix` applies safe fixes then re-verifies in one run.
+- **MCP server v2**: new tools `bilt_patch`, `bilt_evidence`, `bilt_verify` (8 total), tool annotations, `structuredContent` mirroring text content, and `bilt_check` now returns the canonical AgentResponse (schemaVersion "1") with shaping arguments. `bilt_explain` includes a `reproTest` where available.
+- **Repro tests in `explain`**: `bilt explain <rule> --format agent` includes `reproTest` (minimal failing snippet + verification assertion) for covered rules.
+- **Fix**: `AUTHZ-GUIDED-002` now emits route `locations[]`/`filesToInspect[]` instead of empty arrays.
+
 ## [1.1.8] - 2026-10-21
 
 ### Architectural Refactoring & Robustness

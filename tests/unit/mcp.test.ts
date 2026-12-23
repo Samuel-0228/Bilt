@@ -12,7 +12,10 @@ describe("Model Context Protocol (MCP) Server", () => {
     expect(toolNames).toContain("bilt_list_rules");
     expect(toolNames).toContain("bilt_scan");
     expect(toolNames).toContain("bilt_doctor");
-    expect(MCP_TOOLS.length).toBe(5);
+    expect(MCP_TOOLS.length).toBe(8);
+    expect(toolNames).toContain("bilt_patch");
+    expect(toolNames).toContain("bilt_evidence");
+    expect(toolNames).toContain("bilt_verify");
   });
 
   it("should execute bilt_list_rules and return rule definitions", async () => {
@@ -82,9 +85,12 @@ describe("Model Context Protocol (MCP) Server", () => {
     expect(res.isError).toBeFalsy();
     const parsed = JSON.parse(res.content[0]!.text);
 
-    expect(parsed.schema_version).toBe("1.0.0");
+    // Canonical AgentResponse (schemaVersion "1") — see docs/agent-protocol.md
+    expect(parsed.schemaVersion).toBe("1");
     expect(parsed.status).toBeDefined();
     expect(Array.isArray(parsed.findings)).toBe(true);
+    expect(parsed.nextAction).toBeDefined();
+    expect(res.structuredContent).toBeDefined();
   }, 30000);
 
   it("should execute bilt_scan and return scan results", async () => {
