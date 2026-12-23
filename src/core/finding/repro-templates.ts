@@ -29,8 +29,10 @@ if (!apiKey) throw new Error("PAYMENT_API_KEY is required");`,
     prefix: "RULE-ENV-001",
     template: {
       ruleId: "RULE-ENV-001",
+      // NOTE: no credential-shaped URI here — even a fake one trips secret
+      // scanners (including Bilt's own self-check). Describe it in prose.
       repro: `# FAILING: .env committed / secret in client-prefixed var
-NEXT_PUBLIC_DATABASE_URL=postgres://user:pass@host/db`,
+NEXT_PUBLIC_DATABASE_URL=<your-database-url-with-embedded-credentials>`,
       verificationTest: `# PASSING: .env gitignored, only public-safe values prefixed
 # .gitignore contains: .env
 NEXT_PUBLIC_APP_NAME=MyApp`,
