@@ -24,6 +24,7 @@ import { BiltSupervisor } from "../core/watch/supervisor.js";
 export async function executeWatch(
   projectDir: string,
   options: WatchOptions = {},
+  handle?: { onReady?: (stop: () => Promise<void>) => void },
 ): Promise<void> {
   const rootDir = path.resolve(projectDir);
   const config = await loadConfig(rootDir);
@@ -99,7 +100,10 @@ export async function executeWatch(
   );
 
   // ── Graceful shutdown ──────────────────────────────────────────────
+  let stopped = false;
   const cleanup = async (): Promise<void> => {
+    if (stopped) return;
+    stopped = true;
     if (!isAgentFormat && !options.quiet) {
       console.log("");
       console.log(colors.slateDim.dim("  Stopping supervisor watcher…"));
@@ -109,18 +113,29 @@ export async function executeWatch(
       console.log(colors.mintClear.apply("  " + glyphs.fixed + " Watcher stopped."));
       console.log("");
     }
-    process.exit(0);
   };
 
-  process.on("SIGINT", () => {
-    void cleanup();
+  const onSignal = (): void => {
+    void cleanup().then(() => process.exit(0));
+  };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+
+  let resolveStopped!: () => void;
+  const stoppedPromise = new Promise<void>((resolve) => {
+    resolveStopped = resolve;
   });
-  process.on("SIGTERM", () => {
-    void cleanup();
+
+  // Programmatic stop (tests / embedding): resolves the long-lived promise
+  // below without exiting the host process.
+  handle?.onReady?.(async () => {
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+    await cleanup();
+    resolveStopped();
   });
 
   // Keep the process running
-  await new Promise(() => {
-    // Process stays alive until SIGINT/SIGTERM
-  });
+  // Process stays alive until SIGINT/SIGTERM (signal path exits the process).
+  await stoppedPromise;
 }

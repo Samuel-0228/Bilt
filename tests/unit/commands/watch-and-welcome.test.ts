@@ -19,25 +19,39 @@ describe("Commands: watch and welcome", () => {
 
   afterEach(async () => {
     console.log = origLog;
-    await fs.rm(tmpDir, { recursive: true, force: true });
+    // Retry briefly: the supervisor may still be flushing .bilt/ state when
+    // teardown runs; a single rm can race it (ENOTEMPTY on loaded CI runners).
+    for (let attempt = 0; attempt < 10; attempt++) {
+      try {
+        await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+        break;
+      } catch {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+    }
   });
 
   describe("executeWatch", () => {
     it("should initialize supervisor in agent format and run initial baseline", async () => {
       await fs.writeFile(path.join(tmpDir, "package.json"), JSON.stringify({ name: "watch-app" }));
 
-      // We pass a mock or stop right after initialization
-      // Notice executeWatch starts watcher which can be stopped
-      const { stopWatcher } = await import("../../../src/core/watch/watcher.js");
-      try {
-        const watchPromise = executeWatch(tmpDir, { format: "agent", live: true, quiet: true });
-        // Give it 100ms to start
-        await new Promise((r) => setTimeout(r, 100));
-        await stopWatcher(tmpDir);
-        await watchPromise.catch(() => {});
-      } catch {
-        // Handled
-      }
+      // executeWatch blocks until stopped. Capture the programmatic stop
+      // callback via the handle so the watcher really shuts down before
+      // teardown (the old code passed a string to stopWatcher, which
+      // expects a WatcherHandle, so nothing ever stopped).
+      let stop: (() => Promise<void>) | undefined;
+      const watchPromise = executeWatch(tmpDir, { format: "agent", live: true, quiet: true }, {
+        onReady: (s) => {
+          stop = s;
+        },
+      });
+      // Give it time to initialize the supervisor and run the baseline.
+      await vi.waitFor(() => expect(stop).toBeDefined(), { timeout: 5000, interval: 10 });
+      await stop!();
+      await Promise.race([
+        watchPromise,
+        new Promise((r) => setTimeout(r, 2000)),
+      ]);
     });
   });
 
